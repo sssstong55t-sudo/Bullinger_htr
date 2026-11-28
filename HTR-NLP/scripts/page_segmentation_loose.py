@@ -8,21 +8,30 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from scipy import ndimage
 
 
+def _runs(active):
+    edges = np.flatnonzero(np.diff(np.asarray(active, dtype=np.int8), prepend=0, append=0))
+    return list(zip(edges[::2], edges[1::2]))
+
+
 def _paper_bounds(gray: np.ndarray) -> tuple[int, int, int, int]:
     """Locate the main bright sheet and inset past irregular scan edges."""
     height, width = gray.shape
     center = gray[height // 4 : height - height // 4, width // 4 : width - width // 4]
     paper = gray >= 0.72 * np.median(center)
-    rows = np.flatnonzero(paper.mean(axis=1) > 0.60)
-    cols = np.flatnonzero(paper.mean(axis=0) > 0.60)
-    if not rows.size or not cols.size:
+    # Isolated bright pixels/strips outside the sheet must not extend its bounds.
+    rows = _runs(paper.mean(axis=1) > 0.60)
+    cols = _runs(paper.mean(axis=0) > 0.60)
+    if not rows or not cols:
         return 0, 0, width, height
-    # Apply the inset only at edges where a dark surround was detected.
-    xpad, ypad = round(width * .018), round(height * .012)
-    left = int(cols[0]) + xpad if cols[0] else 0
-    right = int(cols[-1]) + 1 - xpad if cols[-1] < width - 1 else width
-    top = int(rows[0]) + ypad if rows[0] else 0
-    bottom = int(rows[-1]) + 1 - ypad if rows[-1] < height - 1 else height
+    top, bottom = max(rows, key=lambda run: run[1] - run[0])
+    left, right = max(cols, key=lambda run: run[1] - run[0])
+    if bottom - top < height // 2 or right - left < width // 2:
+        return 0, 0, width, height
+    xpad, ypad = round(width * .008), round(height * .008)
+    left = left + xpad if left else 0
+    right = right - xpad if right < width else width
+    top = top + ypad if top else 0
+    bottom = bottom - ypad if bottom < height else height
     if left >= right or top >= bottom:
         return 0, 0, width, height
     return left, top, right, bottom
@@ -42,7 +51,7 @@ def _split_tall(start: int, end: int, profile: np.ndarray, typical: float) -> li
     return list(zip(cuts[:-1], cuts[1:]))
 
 
-def _straighten_ink(ink: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _deskew_offsets(ink: np.ndarray) -> np.ndarray:
     """Align a mildly slanted page for line detection, retaining column offsets."""
     height, width = ink.shape
     ys, xs = np.nonzero(ink)
@@ -57,24 +66,31 @@ def _straighten_ink(ink: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         score = np.dot(profile, profile) * (1 - 2 * abs(slope))
         if score > best:
             best, offsets = score, shifts
+    return offsets
+
+
+def _shift_ink(ink, offsets):
+    ys, xs = np.nonzero(ink)
     rows = ys - offsets[xs]
+    height = ink.shape[0]
     inside = (rows >= 0) & (rows < height)
     result = np.zeros_like(ink)
     result[rows[inside], xs[inside]] = True
-    return result, offsets
+    return result
 
 
-def _trace_polygon(ink, left, top, right, bottom, offsets, line_height):
+def _trace_polygon(ink, left, top, right, bottom, offsets, line_height, limits):
     """Follow the local ink center and estimate a top and bottom edge."""
     height, _ = ink.shape
+    top_limit, bottom_limit = limits
     center = (top + bottom - 1) / 2
     reach = max(3, round(line_height * .40))
-    candidates = np.arange(max(0, round(center) - reach),
-                           min(height, round(center) + reach + 1))
+    candidates = np.arange(max(top_limit, round(center) - reach),
+                           min(bottom_limit, round(center) + reach + 1))
     step = max(5, round(line_height * 1.4))
     xs = np.linspace(left, right - 1, max(2, 1 + (right - left) // step)).astype(int)
-    row_min = max(0, top - reach)
-    row_max = min(height, bottom + reach)
+    row_min = max(top_limit, top - reach)
+    row_max = min(bottom_limit, bottom + reach)
     profiles = []
     for x in xs:
         stripe = ink[row_min:row_max, max(left, x - step):min(right, x + step + 1)]
@@ -114,8 +130,10 @@ def _trace_polygon(ink, left, top, right, bottom, offsets, line_height):
             low, high = cy - half / 2, cy + half / 2
         upper.append(min(low - margin, cy - .90 * line_height))
         lower.append(max(high + margin, cy + .90 * line_height))
-    upper = np.clip(ndimage.median_filter(upper, size=3) + offsets[xs], 0, height - 1)
-    lower = np.clip(ndimage.median_filter(lower, size=3) + offsets[xs], 0, height - 1)
+    upper = np.clip(ndimage.median_filter(upper, size=3), top_limit, bottom_limit - 1)
+    lower = np.clip(ndimage.median_filter(lower, size=3), top_limit, bottom_limit - 1)
+    upper = np.clip(upper.astype(int) + offsets[xs], 0, height - 1)
+    lower = np.clip(np.ceil(lower).astype(int) + offsets[xs], 0, height - 1)
     return list(zip(xs, upper)) + list(zip(xs[::-1], lower[::-1]))
 
 
@@ -154,7 +172,13 @@ def _find_lines(image: Image.Image, trace: bool):
     background = np.asarray(paper.filter(ImageFilter.GaussianBlur(max(2, w / 125))),
                             dtype=np.int16)
     contrast = background - pixels
-    ink = contrast >= max(12, float(np.percentile(contrast, 99.5)) * .28)
+    threshold = max(12, float(np.percentile(contrast, 99.5)) * .28)
+    ink = contrast >= threshold
+    faint = contrast >= max(8, threshold * .62)
+    faint[:, faint.mean(axis=0) > .42] = False
+    faint[faint.mean(axis=1) > .72, :] = False
+    faint &= ndimage.uniform_filter(faint.astype(np.float32),
+                                    size=(max(3, h // 120), max(7, w // 25))) > .06
     if scale < 1:
         # Thick background, seals, long creases and isolated specks do not
         # contribute to the projection used to locate handwriting.
@@ -177,23 +201,23 @@ def _find_lines(image: Image.Image, trace: bool):
     paper_h, paper_w = ink.shape
     offsets = np.zeros(paper_w, dtype=int)
     if scale < 1:
-        ink, offsets = _straighten_ink(ink)
-    window = max(1, h // 230)
-    profile = np.convolve(ink.sum(axis=1), np.ones(window) / window, mode="same")
-    if profile.max() == 0:
-        return []
-    rows = profile > max(2, .004 * paper_w, .22 * np.percentile(profile[profile > 0], 95))
-
-    bands, start = [], None
-    for y, on in enumerate(np.append(rows, False)):
-        if on and start is None:
-            start = y
-        elif not on and start is not None:
-            bands.append((start, y))
-            start = None
+        offsets = _deskew_offsets(ink)
+        ink = _shift_ink(ink, offsets)
+        faint = _shift_ink(faint, offsets)
+    window = max(1, min(paper_h, h // 230))
+    kernel = np.ones(window) / window
+    profile = np.convolve(ink.sum(axis=1), kernel, mode="same")
+    bands = []
+    if profile.any():
+        cutoff = max(2, .004 * paper_w, .22 * np.percentile(profile[profile > 0], 95))
+        bands = _runs(profile > cutoff)
+    faint_profile = np.convolve(faint.sum(axis=1), kernel, mode="same")
+    if not bands:
+        profile = faint_profile
+        bands = _runs(profile > max(3, .012 * paper_w))
     if not bands:
         return []
-    if scale == 1 and len(bands) <= 2 and bands[-1][1] - bands[0][0] < h / 6:
+    if width >= 3 * height and scale == 1 and len(bands) <= 2 and bands[-1][1] - bands[0][0] < h / 6:
         return _whole_image(width, height, trace)
     typical = float(np.median([b - a for a, b in bands]))
     bands = [(a, b) for a, b in bands if b - a >= max(2, .35 * typical)]
@@ -204,27 +228,37 @@ def _find_lines(image: Image.Image, trace: bool):
     if len(bands) == 1 and width >= 3 * height:
         return _whole_image(width, height, trace)
 
+    # Recover coherent faint bands in gaps, away from nearby ascenders.
+    recovered = []
+    gap_margin = max(2, round(.75 * typical))
+    for previous, following in zip([(0, 0)] + bands, bands + [(paper_h, paper_h)]):
+        start = previous[1] + (gap_margin if previous[1] else 0)
+        stop = following[0] - (gap_margin if following[0] < paper_h else 0)
+        if start >= stop:
+            continue
+        for a, b in _runs(faint_profile[start:stop] >= max(4, .018 * paper_w)):
+            if b - a >= max(2, .60 * typical):
+                recovered.append((start + a, start + b))
+    bands = sorted(bands + recovered)
+    ink |= faint
     pad = max(2, int(.40 * typical))
-    centers = [(top + bottom) / 2 for top, bottom in bands]
+    boundaries = [0]
+    for (_, prev_bottom), (next_top, _) in zip(bands, bands[1:]):
+        boundaries.append((prev_bottom + next_top) // 2)
+    boundaries.append(paper_h)
     boxes = []
     for i, (top, bottom) in enumerate(bands):
-        # Limit added padding when the next detected line is close.
-        center = centers[i]
-        top_limit, bottom_limit = 0, paper_h
-        if i:
-            top_limit = min(top, round(center - .56 * (center - centers[i - 1])))
-        if i + 1 < len(bands):
-            bottom_limit = max(bottom, round(center + .56 * (centers[i + 1] - center)))
-        top = max(0, top_limit, top - pad)
-        bottom = min(paper_h, bottom_limit, bottom + pad)
-        cols = np.flatnonzero(ink[top:bottom].sum(axis=0) >= 2)
+        top_limit, bottom_limit = boundaries[i:i + 2]
+        top = max(top_limit, top - pad)
+        bottom = min(bottom_limit, bottom + pad)
+        cols = np.flatnonzero(ink[top:bottom].sum(axis=0) >= min(2, bottom - top))
         if not cols.size:
             continue
-        left, right = np.percentile(cols, [1, 99])
-        left = max(0, int(left) - 2 * pad)
-        right = min(paper_w, int(right) + 1 + 2 * pad)
+        left = max(0, int(cols[0]) - 2 * pad)
+        right = min(paper_w, int(cols[-1]) + 1 + 2 * pad)
         if trace:
-            polygon = _trace_polygon(ink, left, top, right, bottom, offsets, typical)
+            polygon = _trace_polygon(ink, left, top, right, bottom, offsets, typical,
+                                     (top_limit, bottom_limit))
             boxes.append([
                 (min(width - 1, round((left_edge + x) * width / w)),
                  min(height - 1, round((top_edge + y) * height / h)))
@@ -243,15 +277,20 @@ def _find_lines(image: Image.Image, trace: bool):
     return boxes
 
 
+def upright_page(image):
+    """Apply EXIF orientation and composite transparency onto paper white."""
+    oriented = ImageOps.exif_transpose(image).convert("RGBA")
+    background = Image.new("RGBA", oriented.size, "white")
+    return Image.alpha_composite(background, oriented).convert("RGB")
+
+
 def split_page(image: Image.Image) -> list[tuple[tuple[int, int, int, int], Image.Image]]:
     """Return (box, RGB crop) pairs in top-to-bottom order.
 
     Coordinates refer to the EXIF-oriented page; right/bottom are exclusive.
     Transparent pixels are composited onto white before finding ink.
     """
-    page = ImageOps.exif_transpose(image).convert("RGBA")
-    background = Image.new("RGBA", page.size, "white")
-    page = Image.alpha_composite(background, page).convert("RGB")
+    page = upright_page(image)
     return [(box, page.crop(box)) for box in find_lines(page)]
 
 
@@ -275,12 +314,11 @@ def export_page(source, output_dir, *, contours=True):
 
     source, output_dir = Path(source), Path(output_dir)
     with Image.open(source) as image:
-        oriented = ImageOps.exif_transpose(image).convert("RGBA")
-        page = Image.alpha_composite(Image.new("RGBA", oriented.size, "white"), oriented).convert("RGB")
+        page = upright_page(image)
     if contours:
         lines = [(*_polygon_crop(page, polygon), polygon) for polygon in find_line_polygons(page)]
     else:
-        lines = [(box, crop, None) for box, crop in split_page(page)]
+        lines = [(box, page.crop(box), None) for box in find_lines(page)]
     output_dir.mkdir(parents=True, exist_ok=False)
     records = []
     preview = page.copy()

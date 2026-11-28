@@ -13,8 +13,6 @@ import os
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageOps
-
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.setdefault('HF_HOME', str(ROOT / '.cache/huggingface'))
 os.environ['HF_HUB_OFFLINE'] = '1'
@@ -23,7 +21,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'outputs/bullinger_htr_delivery/scripts'))
 
 from extract_places import add_alias_candidates, finalize_mentions, whole_word  # noqa: E402
-from page_segmentation_loose import _polygon_crop, find_line_polygons  # noqa: E402
+from page_segmentation_loose import _polygon_crop, find_line_polygons, upright_page  # noqa: E402
+from trocr_page_decode import decode_page_lines  # noqa: E402
 
 TROCR_DIR = ROOT / 'models/bullinger_public_trocr'
 MBERT_DIR = ROOT / 'models/bullinger_mbert_20261022'
@@ -55,12 +54,6 @@ def assemble_places(text, line_id, neural_spans, matchers):
                     add_alias_candidates(mention, alias['candidates'])
     mentions = {key: m for key, m in mentions.items() if whole_word(text, *key)}
     return finalize_mentions(mentions)
-
-
-def upright_page(image):
-    """Rotate by EXIF and put transparent pixels on white, as the page script does."""
-    oriented = ImageOps.exif_transpose(image).convert('RGBA')
-    return Image.alpha_composite(Image.new('RGBA', oriented.size, 'white'), oriented).convert('RGB')
 
 
 class Pipeline:
@@ -112,10 +105,8 @@ class Pipeline:
             for start in range(0, len(crops), self.batch_size):
                 batch = crops[start:start + self.batch_size]
                 pixels = self.processor(images=batch, return_tensors='pt').pixel_values.to(self.device)
-                generated = self.htr.generate(pixels, **self.generation, num_return_sequences=1,
-                                              return_dict_in_generate=True, output_scores=False)
-                texts += [t.strip() for t in self.processor.batch_decode(
-                    generated.sequences, skip_special_tokens=True)]
+                texts.extend(text for text, _ in decode_page_lines(
+                    self.htr, self.processor, pixels, self.generation))
         return texts
 
     def _find_spans(self, texts):
@@ -125,7 +116,7 @@ class Pipeline:
         for start in range(0, len(filled), 32):
             chunk = filled[start:start + 32]
             rows = [{'text': texts[i]} for i in chunk]
-            for i, result in zip(chunk, predict(self.ner, self.ner_tokenizer, rows)):
+            for i, result in zip(chunk, predict(self.ner, self.ner_tokenizer, rows), strict=True):
                 spans[i] = result['mentions']
         return spans
 
@@ -140,7 +131,7 @@ class Pipeline:
         with self.torch.inference_mode():
             spans = self._find_spans(texts)
         lines = []
-        for number, ((box, _), polygon, text, found) in enumerate(zip(cropped, polygons, texts, spans), 1):
+        for number, ((box, _), polygon, text, found) in enumerate(zip(cropped, polygons, texts, spans, strict=True), 1):
             line_id = f'line_{number:04d}'
             lines.append({
                 'line_id': line_id,

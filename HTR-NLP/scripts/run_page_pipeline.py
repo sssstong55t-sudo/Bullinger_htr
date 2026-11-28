@@ -17,7 +17,9 @@ import subprocess
 import sys
 import zipfile
 
-from PIL import Image, ImageOps
+from PIL import Image
+
+from page_segmentation_loose import upright_page
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,7 +67,8 @@ def export_results(RESULT, PAGE, CROPS, original_name, upload_info, page_id):
     crop_paths = [CROPS / line['image'] for line in manifest['lines']]
     htr = index_by_image(read_jsonl(HTR))
     ner = index_by_image(read_jsonl(PLACES))
-    if not (set(htr) == set(ner) == set(path.resolve() for path in crop_paths)):
+    manifest_paths = {path.resolve() for path in crop_paths}
+    if len(manifest_paths) != len(crop_paths) or set(htr) != manifest_paths or set(ner) != manifest_paths:
         raise ValueError('Line images do not align across pipeline stages.')
     counts = Counter()
     lines = []
@@ -213,8 +216,7 @@ def main():
     (result / 'input').mkdir()
     page = result / 'input/page.png'
     with Image.open(source) as image:
-        oriented = ImageOps.exif_transpose(image).convert('RGB')
-        oriented.save(page)
+        upright_page(image).save(page)
     crops = result / 'crops'
     run_stage('page_segmentation_loose.py', '--image', page, '--output-dir', crops)
     manifest = json.loads((crops / 'manifest.json').read_text(encoding='utf-8'))
@@ -222,7 +224,7 @@ def main():
     if not crop_paths:
         raise ValueError('No text lines found; inspect crops/preview.png and try another image.')
     run_stage('transcribe_images.py', '--images', *crop_paths,
-              '--output', result / 'htr.jsonl', '--device', args.device)
+              '--output', result / 'htr.jsonl', '--device', args.device, '--retry-token-limit')
     run_stage('extract_places.py', '--input', result / 'htr.jsonl',
               '--output', result / 'places.jsonl')
     export_results(result, page, crops, source.name,
