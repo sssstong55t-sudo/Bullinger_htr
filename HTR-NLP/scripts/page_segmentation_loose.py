@@ -1,7 +1,7 @@
 """Split a manuscript page into line boxes with a horizontal ink profile.
 
 Simple on purpose: works for fairly straight lines with white space between them.
-Strongly slanted or touching lines and marginal notes need a trained segmenter.
+A second pass can separate lighter left-margin ink on color scans.
 """
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
@@ -49,6 +49,20 @@ def _split_tall(start: int, end: int, profile: np.ndarray, typical: float) -> li
         cuts.append(lo + int(np.argmin(profile[lo : hi + 1])) if hi > lo else target)
     cuts.append(end)
     return list(zip(cuts[:-1], cuts[1:]))
+
+
+def _join_line_fragments(bands, typical, pitch):
+    """Join short neighboring bands when their total height fits one line."""
+    joined = [bands[0]]
+    for start, end in bands[1:]:
+        prev_start, prev_end = joined[-1]
+        short_fragment = min(prev_end - prev_start, end - start) <= .70 * typical
+        if (short_fragment and start - prev_end <= .45 * typical
+                and end - prev_start <= .83 * pitch):
+            joined[-1] = (prev_start, end)
+        else:
+            joined.append((start, end))
+    return joined
 
 
 def _deskew_offsets(ink: np.ndarray) -> np.ndarray:
@@ -224,7 +238,14 @@ def _find_lines(image: Image.Image, trace: bool):
     if not bands:
         return []
     typical = float(np.median([b - a for a, b in bands]))
-    bands = [part for a, b in bands for part in _split_tall(a, b, profile, typical)]
+    centers = np.array([(a + b) / 2 for a, b in bands])
+    spacings = np.diff(centers)
+    regular = spacings[spacings >= 1.45 * typical]
+    pitch = float(np.median(regular)) if regular.size else 2 * typical
+    joined = _join_line_fragments(bands, typical, pitch)
+    repaired = set(joined) - set(bands)
+    bands = [part for a, b in joined
+             for part in _split_tall(a, b, profile, max(typical, .65 * pitch))]
     if len(bands) == 1 and width >= 3 * height:
         return _whole_image(width, height, trace)
 
@@ -237,8 +258,15 @@ def _find_lines(image: Image.Image, trace: bool):
         if start >= stop:
             continue
         for a, b in _runs(faint_profile[start:stop] >= max(4, .018 * paper_w)):
-            if b - a >= max(2, .60 * typical):
-                recovered.append((start + a, start + b))
+            band = (start + a, start + b)
+            if b - a < max(2, .60 * typical):
+                continue
+            center = sum(band) / 2
+            columns = np.flatnonzero(faint[band[0]:band[1]].any(axis=0))
+            short = columns[-1] - columns[0] < .25 * paper_w
+            separated = min(abs(center - (x + y) / 2) for x, y in bands) >= .65 * pitch
+            if short or separated:
+                recovered.append(band)
     bands = sorted(bands + recovered)
     ink |= faint
     pad = max(2, int(.40 * typical))
@@ -249,16 +277,28 @@ def _find_lines(image: Image.Image, trace: bool):
     boxes = []
     for i, (top, bottom) in enumerate(bands):
         top_limit, bottom_limit = boundaries[i:i + 2]
-        top = max(top_limit, top - pad)
-        bottom = min(bottom_limit, bottom + pad)
+        repaired_line = (top, bottom) in repaired
+        if repaired_line:
+            top, bottom = top_limit, bottom_limit
+        else:
+            top = max(top_limit, top - pad)
+            bottom = min(bottom_limit, bottom + pad)
         cols = np.flatnonzero(ink[top:bottom].sum(axis=0) >= min(2, bottom - top))
         if not cols.size:
             continue
         left = max(0, int(cols[0]) - 2 * pad)
         right = min(paper_w, int(cols[-1]) + 1 + 2 * pad)
         if trace:
-            polygon = _trace_polygon(ink, left, top, right, bottom, offsets, typical,
-                                     (top_limit, bottom_limit))
+            if repaired_line:
+                # A fragment at one end can lie far from the line's global
+                # center. Keep the entire strip between its two neighbors.
+                xs = np.unique(np.append(np.arange(left, right, max(4, round(typical))), right - 1))
+                upper = np.clip(top + offsets[xs], 0, paper_h - 1)
+                lower = np.clip(bottom - 1 + offsets[xs], 0, paper_h - 1)
+                polygon = list(zip(xs, upper)) + list(zip(xs[::-1], lower[::-1]))
+            else:
+                polygon = _trace_polygon(ink, left, top, right, bottom, offsets, typical,
+                                         (top_limit, bottom_limit))
             boxes.append([
                 (min(width - 1, round((left_edge + x) * width / w)),
                  min(height - 1, round((top_edge + y) * height / h)))
@@ -304,6 +344,76 @@ def _polygon_crop(page, polygon):
     return box, Image.composite(crop, Image.new("RGB", crop.size, "white"), mask)
 
 
+PAGE_READING_ORDER = "body top-to-bottom, then left marginalia top-to-bottom"
+
+
+def _warm_ink(page):
+    """Find light brown ink against paper, excluding the dark body strokes."""
+    gray = ImageOps.grayscale(page)
+    pixels = np.asarray(gray, dtype=np.int16)
+    background = np.asarray(gray.filter(ImageFilter.GaussianBlur(max(2, page.width / 125))),
+                            dtype=np.int16)
+    rgb = np.asarray(page, dtype=np.int16)
+    paper = float(np.median(pixels))
+    return ((background - pixels >= max(12, .105 * paper))
+            & (pixels >= .56 * paper)
+            & (rgb[:, :, 0] - rgb[:, :, 2] >= .15 * paper))
+
+
+def _left_marginal_lines(page, body_polygons):
+    """Extract small, clustered lines of lighter ink near the left edge."""
+    if len(body_polygons) < 6:
+        return []
+    scale = min(1., 1800 / max(page.size))
+    width, height = (round(value * scale) for value in page.size)
+    sample = page.resize((width, height), Image.Resampling.LANCZOS)
+    left, right = round(.04 * width), round(.18 * width)
+    top, bottom = max(0, min(y for _, y in body_polygons[2])), max(y for _, y in body_polygons[-2])
+    ink = _warm_ink(sample)[:, left:right]
+    profile = ndimage.gaussian_filter1d(ink.sum(axis=1).astype(float), sigma=max(1., width / 900))
+    strip_width = right - left
+    bands = _runs(profile >= .057 * strip_width)
+    notes = []
+    for index, (start, stop) in enumerate(bands):
+        if (start < top * scale or stop > bottom * scale
+                or not .003 * height <= stop - start <= .032 * height
+                or profile[start:stop].max() < .09 * strip_width):
+            continue
+        padding = max(2, round(height * .004))
+        upper = (bands[index - 1][1] + start) // 2 if index else 0
+        lower = (bands[index + 1][0] + stop) // 2 if index + 1 < len(bands) else height
+        start, stop = max(upper, start - padding), min(lower, stop + padding)
+        column_mass = ink[start:stop].sum(axis=0)
+        dense = ndimage.gaussian_filter1d(column_mass.astype(float), sigma=max(1., width / 900)) >= 1.1
+        # Bridge letter spacing but ignore scattered fragments farther right.
+        groups = _runs(ndimage.binary_closing(dense, structure=np.ones(max(3, round(.04 * strip_width)))))
+        if not groups:
+            continue
+        first, last = max(groups, key=lambda group: column_mass[group[0]:group[1]].sum())
+        if last - first < .10 * strip_width or strip_width - last < .03 * strip_width:
+            continue
+        x0 = max(left, left + first - 4)
+        x1 = min(right, left + last + 4)
+        box = tuple(round(value / scale) for value in (x0, start, x1, stop))
+        x0, y0, x1, y1 = box
+        crop = page.crop(box)
+        # Use the page-scale background radius on this small crop by mapping
+        # the already classified ink back to the source coordinates.
+        mask = Image.fromarray(ink[start:stop, round(x0 * scale) - left:round(x1 * scale) - left])
+        mask = mask.resize(crop.size, Image.Resampling.NEAREST)
+        crop = Image.composite(crop, Image.new("RGB", crop.size, "white"), mask)
+        polygon = [(x0, y0), (x1 - 1, y0), (x1 - 1, y1 - 1), (x0, y1 - 1)]
+        notes.append((box, crop, polygon, "left_marginalia"))
+    return notes
+
+
+def crop_page_lines(page):
+    """Return body crops followed by independently masked marginal lines."""
+    polygons = find_line_polygons(page)
+    body = [(*_polygon_crop(page, polygon), polygon, "body") for polygon in polygons]
+    return body + _left_marginal_lines(page, polygons)
+
+
 def export_page(source, output_dir, *, contours=True):
     """Export PNG lines, manifest.json and preview.png into a new directory.
 
@@ -316,28 +426,29 @@ def export_page(source, output_dir, *, contours=True):
     with Image.open(source) as image:
         page = upright_page(image)
     if contours:
-        lines = [(*_polygon_crop(page, polygon), polygon) for polygon in find_line_polygons(page)]
+        lines = crop_page_lines(page)
     else:
-        lines = [(box, page.crop(box), None) for box in find_lines(page)]
+        lines = [(box, page.crop(box), None, "body") for box in find_lines(page)]
     output_dir.mkdir(parents=True, exist_ok=False)
     records = []
     preview = page.copy()
     draw = ImageDraw.Draw(preview)
-    for number, (box, crop, polygon) in enumerate(lines, 1):
+    for number, (box, crop, polygon, region) in enumerate(lines, 1):
         filename = f"line_{number:04d}.png"
         crop.save(output_dir / filename)
-        records.append({"line_id": f"line_{number:04d}", "image": filename, "bbox": list(box)})
+        records.append({"line_id": f"line_{number:04d}", "image": filename, "bbox": list(box), "region": region})
         left, top, right, bottom = box
         if polygon is None:
             draw.rectangle((left, top, right - 1, bottom - 1), outline="red", width=2)
         else:
             records[-1]["polygon"] = [list(point) for point in polygon]
-            draw.line(polygon + [polygon[0]], fill="red", width=2)
+            draw.line(polygon + [polygon[0]], fill="purple" if region == "left_marginalia" else "red", width=2)
         draw.text((left, top), str(number), fill="blue")
     preview.save(output_dir / "preview.png")
     manifest = {"source": str(source.resolve()), "page_size": list(page.size),
                 "coordinate_system": "EXIF-oriented pixels; left, top, right, bottom; right/bottom exclusive",
-                "reading_order": "top-to-bottom, single column", "lines": records}
+                "reading_order": PAGE_READING_ORDER if contours else "top-to-bottom, single column",
+                "lines": records}
     (output_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return manifest
 

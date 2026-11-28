@@ -94,7 +94,8 @@ def export_results(RESULT, PAGE, CROPS, original_name, upload_info, page_id):
             counts[status] += 1
         lines.append({'line_id': segment['line_id'], 'image': 'crops/' + segment['image'],
                       'bbox': segment['bbox'], 'polygon': segment['polygon'],
-                      'text': prediction['text'], 'places': entities['places']})
+                      'text': prediction['text'], 'region': segment.get('region', 'body'),
+                      'places': entities['places']})
     payload = {
         'page': {'page_id': page_id, **upload_info, 'image': 'input/page.png',
                  'image_sha256': sha256(PAGE), 'width': manifest['page_size'][0],

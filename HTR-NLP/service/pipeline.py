@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'outputs/bullinger_htr_delivery/scripts'))
 
 from extract_places import add_alias_candidates, finalize_mentions, whole_word  # noqa: E402
-from page_segmentation_loose import _polygon_crop, find_line_polygons, upright_page  # noqa: E402
+from page_segmentation_loose import PAGE_READING_ORDER, crop_page_lines, upright_page  # noqa: E402
 from trocr_page_decode import decode_page_lines  # noqa: E402
 
 TROCR_DIR = ROOT / 'models/bullinger_public_trocr'
@@ -123,26 +123,27 @@ class Pipeline:
     def recognize(self, image):
         """Read one page image. Returns the same lines/places as page_response.json."""
         page = upright_page(image)
-        polygons = find_line_polygons(page)
-        if not polygons:
+        cropped = crop_page_lines(page)
+        if not cropped:
             raise NoLinesFound('No text lines found on this page')
-        cropped = [_polygon_crop(page, polygon) for polygon in polygons]
-        texts = self._read_lines([crop for _, crop in cropped])
+        texts = self._read_lines([crop for _, crop, _, _ in cropped])
         with self.torch.inference_mode():
             spans = self._find_spans(texts)
         lines = []
-        for number, ((box, _), polygon, text, found) in enumerate(zip(cropped, polygons, texts, spans, strict=True), 1):
+        for number, ((box, _, polygon, region), text, found) in enumerate(
+                zip(cropped, texts, spans, strict=True), 1):
             line_id = f'line_{number:04d}'
             lines.append({
                 'line_id': line_id,
                 'bbox': [int(v) for v in box],
                 'polygon': [[int(x), int(y)] for x, y in polygon],
                 'text': text,
+                'region': region,
                 'places': assemble_places(text, line_id, found, self.matchers),
             })
         return {
             'page': {'width': page.width, 'height': page.height, 'coordinate_system': COORDINATE_SYSTEM,
-                     'reading_order': 'top-to-bottom, single column'},
+                     'reading_order': PAGE_READING_ORDER},
             'pipeline': {'htr_model': 'pstroe/bullinger-general-model', 'segmentation': 'contours',
                          'place_extraction_mode': 'mbert_with_aliases'},
             'lines': lines,

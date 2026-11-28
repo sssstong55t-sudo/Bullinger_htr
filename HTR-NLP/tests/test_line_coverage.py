@@ -8,11 +8,33 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
-from page_segmentation_loose import _polygon_crop, find_line_polygons
+from page_segmentation_loose import _join_line_fragments, _polygon_crop, crop_page_lines, find_line_polygons
 from trocr_page_decode import decode_page_lines
 
 
 class LineCoverage(unittest.TestCase):
+    def test_close_short_fragments_are_joined_but_full_lines_stay_separate(self):
+        self.assertEqual(
+            _join_line_fragments([(10, 24), (25, 32), (45, 60), (61, 76)], 15, 36),
+            [(10, 32), (45, 60), (61, 76)],
+        )
+
+    def test_light_brown_margin_has_its_own_crop(self):
+        image = Image.new('RGB', (850, 600), (236, 223, 190))
+        draw = ImageDraw.Draw(image)
+        for y in range(60, 540, 54):
+            for x in range(165, 780, 15):
+                draw.rectangle((x, y, x + 5, y + 9), fill=(72, 57, 42))
+        for x in range(47, 136, 9):
+            draw.rectangle((x, 282, x + 5, 290), fill=(164, 143, 98))
+        lines = crop_page_lines(image)
+        notes = [(box, crop) for box, crop, _, region in lines if region == 'left_marginalia']
+        self.assertEqual(len(notes), 1)
+        (left, top, right, bottom), note = notes[0]
+        self.assertTrue(left < 50 < right < 160 and top <= 286 < bottom)
+        self.assertNotEqual(note.getpixel((50 - left, 286 - top)), (255, 255, 255))
+        self.assertEqual(lines[-1][3], 'left_marginalia')
+
     def test_faint_short_line_between_dark_body_lines(self):
         image = Image.new('RGB', (500, 280), 'white')
         draw = ImageDraw.Draw(image)
