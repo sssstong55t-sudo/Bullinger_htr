@@ -347,17 +347,20 @@ def _polygon_crop(page, polygon):
 PAGE_READING_ORDER = "body top-to-bottom, then left marginalia top-to-bottom"
 
 
-def _warm_ink(page):
-    """Find light brown ink against paper, excluding the dark body strokes."""
+def _margin_ink(page, include_dark):
+    """Separate light brown annotations and, on wide gutters, dark ink."""
     gray = ImageOps.grayscale(page)
     pixels = np.asarray(gray, dtype=np.int16)
     background = np.asarray(gray.filter(ImageFilter.GaussianBlur(max(2, page.width / 125))),
                             dtype=np.int16)
     rgb = np.asarray(page, dtype=np.int16)
     paper = float(np.median(pixels))
-    return ((background - pixels >= max(12, .105 * paper))
+    contrast = background - pixels
+    warm = ((contrast >= max(12, .105 * paper))
             & (pixels >= .56 * paper)
             & (rgb[:, :, 0] - rgb[:, :, 2] >= .15 * paper))
+    dark = (contrast >= .16 * paper) & (pixels < .56 * paper) if include_dark else None
+    return warm, dark
 
 
 def _left_marginal_lines(page, body_polygons):
@@ -367,30 +370,62 @@ def _left_marginal_lines(page, body_polygons):
     scale = min(1., 1800 / max(page.size))
     width, height = (round(value * scale) for value in page.size)
     sample = page.resize((width, height), Image.Resampling.LANCZOS)
-    left, right = round(.04 * width), round(.18 * width)
-    top, bottom = max(0, min(y for _, y in body_polygons[2])), max(y for _, y in body_polygons[-2])
-    ink = _warm_ink(sample)[:, left:right]
-    profile = ndimage.gaussian_filter1d(ink.sum(axis=1).astype(float), sigma=max(1., width / 900))
-    strip_width = right - left
-    bands = _runs(profile >= .057 * strip_width)
+    left = round(.04 * width)
+    nominal_width = round(.18 * width) - left
+    top = max(0, min(y for _, y in body_polygons[2])) * scale
+    bottom = max(y for _, y in body_polygons[-2]) * scale
+
+    # A repeated inset across body lines identifies a wider writing gutter.
+    # Discard outlying starts such as headings or lines already touching notes.
+    starts = [min(x for x, _ in polygon) / page.width for polygon in body_polygons]
+    inset_starts = [x for x in starts if .18 <= x <= .36]
+    inset = float(np.median(inset_starts)) if inset_starts else 0
+    wide = sum(abs(x - inset) <= .025 for x in inset_starts) >= max(4, len(starts) // 3)
+    right = round((inset + .028 if wide else .18) * width)
+    warm, dark = _margin_ink(sample, include_dark=wide)
+    notes = _marginal_bands(page, warm[:, left:right], left, top, bottom,
+                            scale, nominal_width, anchor=round((inset - .025) * width) if wide else None)
+    if wide:
+        # Dark pen strokes count only in the clear gutter, before the body
+        # column. Keep light-ink detections where the two passes overlap.
+        dark_right = round((inset - .014) * width)
+        dark_notes = _marginal_bands(page, dark[:, left:dark_right], left, top, bottom,
+                                     scale, nominal_width, dark_ink=True)
+        notes += [note for note in dark_notes
+                  if all(note[0][3] <= other[0][1] or note[0][1] >= other[0][3] for other in notes)]
+    return sorted(notes, key=lambda note: note[0][1])
+
+
+def _marginal_bands(page, ink, left, top, bottom, scale, nominal_width, *, anchor=None, dark_ink=False):
+    height, _ = ink.shape
+    width = round(page.width * scale)
+    right = left + ink.shape[1]
+    sigma = max(1., width / 900)
+    profile = ndimage.gaussian_filter1d(ink.sum(axis=1).astype(float), sigma=sigma)
+    floor = .025 if dark_ink else (.07 if anchor is not None else .057)
+    bands = _runs(profile >= floor * nominal_width)
     notes = []
     for index, (start, stop) in enumerate(bands):
-        if (start < top * scale or stop > bottom * scale
+        if (start < top or stop > bottom
                 or not .003 * height <= stop - start <= .032 * height
-                or profile[start:stop].max() < .09 * strip_width):
+                or profile[start:stop].max() < .09 * nominal_width):
             continue
         padding = max(2, round(height * .004))
         upper = (bands[index - 1][1] + start) // 2 if index else 0
         lower = (bands[index + 1][0] + stop) // 2 if index + 1 < len(bands) else height
         start, stop = max(upper, start - padding), min(lower, stop + padding)
         column_mass = ink[start:stop].sum(axis=0)
-        dense = ndimage.gaussian_filter1d(column_mass.astype(float), sigma=max(1., width / 900)) >= 1.1
+        dense = ndimage.gaussian_filter1d(column_mass.astype(float), sigma=sigma) >= 1.1
         # Bridge letter spacing but ignore scattered fragments farther right.
-        groups = _runs(ndimage.binary_closing(dense, structure=np.ones(max(3, round(.04 * strip_width)))))
+        groups = _runs(ndimage.binary_closing(dense, structure=np.ones(max(3, round(.04 * nominal_width)))))
         if not groups:
             continue
         first, last = max(groups, key=lambda group: column_mass[group[0]:group[1]].sum())
-        if last - first < .10 * strip_width or strip_width - last < .03 * strip_width:
+        if last - first < .10 * nominal_width:
+            continue
+        if anchor is None and ink.shape[1] - last < .03 * nominal_width:
+            continue
+        if anchor is not None and left + first > anchor:
             continue
         x0 = max(left, left + first - 4)
         x1 = min(right, left + last + 4)

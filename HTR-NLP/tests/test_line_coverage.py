@@ -35,6 +35,30 @@ class LineCoverage(unittest.TestCase):
         self.assertNotEqual(note.getpixel((50 - left, 286 - top)), (255, 255, 255))
         self.assertEqual(lines[-1][3], 'left_marginalia')
 
+    def test_wide_gutter_keeps_light_and_dark_marginal_lines_separate(self):
+        image = Image.new('RGB', (1000, 720), (236, 223, 190))
+        draw = ImageDraw.Draw(image)
+        dark = (72, 57, 42)
+        for y in range(70, 650, 55):
+            for x in range(252, 920, 14):
+                draw.rectangle((x, y, x + 5, y + 10), fill=dark)
+        for x in range(121, 231, 9):
+            draw.rectangle((x, 218, x + 5, 228), fill=(164, 143, 98))
+        for x in range(120, 205, 10):
+            draw.rectangle((x, 453, x + 5, 465), fill=dark)
+
+        lines = crop_page_lines(image)
+        self.assertEqual(
+            [polygon for _, _, polygon, region in lines if region == 'body'],
+            find_line_polygons(image),
+        )
+        notes = [(box, crop) for box, crop, _, region in lines if region == 'left_marginalia']
+        self.assertEqual(len(notes), 2)
+        for ((left, top, right, bottom), crop), (x, y) in zip(notes, [(211, 222), (150, 457)]):
+            self.assertTrue(left <= x < right < 252 and top <= y < bottom)
+            self.assertNotEqual(crop.getpixel((x - left, y - top)), (255, 255, 255))
+        self.assertLessEqual(notes[0][0][3], notes[1][0][1])
+
     def test_faint_short_line_between_dark_body_lines(self):
         image = Image.new('RGB', (500, 280), 'white')
         draw = ImageDraw.Draw(image)
