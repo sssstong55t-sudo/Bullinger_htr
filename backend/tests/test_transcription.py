@@ -92,6 +92,36 @@ def test_process_page_stores_every_line(fake_pipeline, client, collection, repo,
     assert mention["official_place_candidates"][0]["canonical_name"] == "Basel"
 
 
+def test_existing_transcription_gets_missing_official_place_candidate(client, collection, repo):
+    _, page_id = _page(client, collection["id"])
+    mention = {
+        "start": 0,
+        "end": 6,
+        "text": "Tiguro",
+        "sources": ["mbert"],
+        "official_place_candidates": [],
+        "place_link_status": "unmatched",
+    }
+    repo.save_page_lines(
+        page_id,
+        [{"line_index": 0, "text": "Tiguro, 20. aprilis 1525.", "places": [mention]}],
+        1000,
+        400,
+    )
+
+    response = client.get(f"/api/pages/{page_id}/transcription")
+    assert response.status_code == 200
+    place = response.json()["lines"][0]["places"][0]
+    assert place["text"] == "Tiguro"
+    assert (place["start"], place["end"]) == (0, 6)
+    assert place["place_link_status"] == "candidate_for_review"
+    (candidate,) = place["official_place_candidates"]
+    assert candidate["official_place_id"] == "l587"
+    assert candidate["canonical_name"] == "Zürich"
+    assert (candidate["latitude"], candidate["longitude"]) == (47.36667, 8.55)
+    assert repo.list_page_lines(page_id)[0]["places"] == [mention]
+
+
 def test_failed_pipeline_is_reported_not_raised(fake_pipeline, client, collection, repo, storage):
     fake_pipeline("fail")
     _, page_id = _page(client, collection["id"])

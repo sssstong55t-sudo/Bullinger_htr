@@ -13,7 +13,7 @@ from deps import (
     require_visible_collection,
 )
 from schemas import DocumentOut, PageOut, PageTranscriptionOut, TranscribeQueued
-from services import htr_worker
+from services import htr_worker, place_linker
 from services.storage import ObjectStorage
 
 router = APIRouter(prefix="/api", tags=["documents"])
@@ -89,7 +89,7 @@ def get_page_transcription(
         "error": page.get("htr_error"),
         "width": page.get("htr_width"),
         "height": page.get("htr_height"),
-        "lines": lines,
+        "lines": place_linker.add_missing_page_candidates(lines),
     }
 
 

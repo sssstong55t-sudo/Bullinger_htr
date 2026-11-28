@@ -19,6 +19,7 @@ from pathlib import Path
 
 import config
 from database.repository import Repository
+from services.candidates import choose_candidate
 from services.place_lookup import PlaceLookup, resolve_mention
 
 logger = logging.getLogger("uvicorn.error")
@@ -31,6 +32,35 @@ def get_lookup() -> PlaceLookup:
     """The official place list, loaded once."""
     resources = Path(config.BASE_DIR) / "resources"
     return PlaceLookup.from_files(resources / "place_variants.json", resources / "localities.xml")
+
+
+def add_missing_page_candidates(lines: list[dict]) -> list[dict]:
+    """Expose resolved variants on old transcriptions without modifying saved rows."""
+    if not any(line.get("places") for line in lines):
+        return lines
+    lookup = get_lookup()
+
+    def add_candidate(mention: dict) -> dict:
+        if mention.get("official_place_candidates"):
+            return mention
+        candidates = lookup.candidates_for(mention["text"])
+        choice = choose_candidate(candidates)
+        if choice.status != "resolved":
+            return mention
+        return {
+            **mention,
+            "official_place_candidates": [
+                c for c in candidates if c["official_place_id"] == choice.official_place_id
+            ],
+            "place_link_status": "candidate_for_review",
+            "sources": list(
+                dict.fromkeys([*(mention.get("sources") or []), "official_source_variant"])
+            ),
+        }
+
+    return [
+        {**line, "places": [add_candidate(m) for m in line.get("places") or []]} for line in lines
+    ]
 
 
 def resolve_page(lines: list[dict], lookup: PlaceLookup) -> list[dict]:
