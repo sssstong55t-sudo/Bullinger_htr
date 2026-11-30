@@ -83,13 +83,14 @@ def get_page_transcription(
         raise HTTPException(status_code=404, detail="Page not found")
     _require_visible_document(repo, page["document_id"], user)
     lines = repo.list_page_lines(str(page_id)) if page["status"] == "complete" else []
+    last_page = bool(lines) and place_linker.is_last_page(repo, page)
     return {
         "page_id": page["id"],
         "status": page["status"],
         "error": page.get("htr_error"),
         "width": page.get("htr_width"),
         "height": page.get("htr_height"),
-        "lines": place_linker.add_missing_page_candidates(lines),
+        "lines": place_linker.page_places_for_display(lines, last_page=last_page),
     }
 
 

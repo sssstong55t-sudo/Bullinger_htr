@@ -122,6 +122,59 @@ def test_existing_transcription_gets_missing_official_place_candidate(client, co
     assert repo.list_page_lines(page_id)[0]["places"] == [mention]
 
 
+def test_closing_dateline_recovers_unlabelled_place_and_confirms_pin(client, collection, repo):
+    from services.place_linker import get_lookup, page_places_for_display, resolve_page
+
+    _, page_id = _page(client, collection["id"])
+    line = {"line_index": 0, "text": "Ex Tiguro, 20. aprilis 1525.", "places": []}
+    repo.save_page_lines(page_id, [line], 1000, 400)
+
+    response = client.get(f"/api/pages/{page_id}/transcription")
+    assert response.status_code == 200
+    (mention,) = response.json()["lines"][0]["places"]
+    assert (mention["start"], mention["end"], mention["text"]) == (3, 9, "Tiguro")
+    assert mention["map_location"]["official_place_id"] == "l587"
+    assert mention["map_location"]["name"] == "Zürich"
+    assert "closing_dateline" in mention["sources"]
+    assert (
+        resolve_page([{"text": line["text"], "places": [mention]}], get_lookup())[0][
+            "official_place_id"
+        ]
+        == "l587"
+    )
+    assert page_places_for_display([line], last_page=False) == [line]
+    assert (
+        page_places_for_display(
+            [{"text": line["text"], "places": [], "region": "left_marginalia"}], last_page=True
+        )[0]["places"]
+        == []
+    )
+
+
+def test_pin_is_withheld_when_an_alternative_has_no_coordinates():
+    from services.place_linker import page_places_for_display
+    from services.place_lookup import PlaceLookup
+
+    zurich = {
+        "official_place_id": "l587",
+        "canonical_name": "Zürich",
+        "latitude": 47.36667,
+        "longitude": 8.55,
+        "official_name_fields": {"country": "Schweiz"},
+    }
+    other = {"official_place_id": "l999", "canonical_name": "Another place"}
+    mention = {
+        "start": 0,
+        "end": 6,
+        "text": "Tiguro",
+        "official_place_candidates": [zurich, other],
+    }
+    lines = [{"text": "Tiguro", "places": [mention]}]
+    (row,) = page_places_for_display(lines, last_page=False, lookup=PlaceLookup({}, {}))
+    assert row["places"][0]["map_location"] is None
+    assert row["places"][0]["official_place_candidates"] == [zurich, other]
+
+
 def test_failed_pipeline_is_reported_not_raised(fake_pipeline, client, collection, repo, storage):
     fake_pipeline("fail")
     _, page_id = _page(client, collection["id"])

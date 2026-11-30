@@ -557,25 +557,21 @@ function TranscriptionPanel({
   );
 }
 
-/**
- * The places on a page: one entry per distinct mention, with coordinates from
- * the first candidate that has them. A single candidate is only a suggestion
- * for review, never a confirmed location, and a mention without coordinates
- * still counts (it just gets no pin).
- */
 function collectPlaces(lines) {
   const found = new Map();
   for (const line of lines) {
     for (const mention of line.places ?? []) {
-      const key = mention.text.toLowerCase();
-      if (found.has(key)) continue;
       const candidates = mention.official_place_candidates ?? [];
-      const located = candidates.find(
-        (c) => c.latitude != null && c.longitude != null,
-      );
+      const located = mention.map_location;
+      const key = JSON.stringify([
+        mention.text.toLowerCase(),
+        located?.official_place_id ?? null,
+      ]);
+      if (found.has(key)) continue;
       found.set(key, {
+        key,
         name: mention.text,
-        officialName: (located ?? candidates[0])?.canonical_name ?? null,
+        officialName: located?.name ?? null,
         candidateCount: candidates.length,
         lat: located?.latitude ?? null,
         lng: located?.longitude ?? null,
@@ -610,7 +606,7 @@ function PlacesBar({ places, mapKey }) {
           {hasPlaces ? (
             places.map((place) => (
               <span
-                key={place.name}
+                key={place.key}
                 className="shrink-0 rounded-full bg-[#edf1ed] px-2 py-0.5 text-xs text-[#476d5b]"
               >
                 {place.name}
@@ -653,7 +649,7 @@ function PlacesBar({ places, mapKey }) {
               />
               {pinned.map((place) => (
                 <CircleMarker
-                  key={place.name}
+                  key={place.key}
                   center={[place.lat, place.lng]}
                   radius={8}
                   pathOptions={{
@@ -671,7 +667,7 @@ function PlacesBar({ places, mapKey }) {
 
           <ul className="max-h-[200px] divide-y divide-[#edf0ed] overflow-auto border-t border-[#edf0ed] md:border-l md:border-t-0">
             {places.map((place) => (
-              <li key={place.name} className="px-4 py-2.5">
+              <li key={place.key} className="px-4 py-2.5">
                 <p className="text-sm font-medium text-[#1e302b]">
                   {place.name}
                   {place.officialName && place.officialName !== place.name && (
